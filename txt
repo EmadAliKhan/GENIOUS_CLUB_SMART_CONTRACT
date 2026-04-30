@@ -1,0 +1,473 @@
+
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.19;
+
+import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+
+interface IDAO {
+    function stakeTokensFromUser(address token, address user, uint256 amount) external;
+}
+
+interface IStakingTreasury {
+    function unlockTokens(uint256 _amount) external;
+    function adminWithdraw(uint256 _amount) external;
+}
+
+contract AguaStaking is Ownable, ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
+    IERC20 public stakingToken;
+    address public daoAddress;
+    address public adminWallet;
+
+    struct StakeInfo {
+        uint256 amount;
+        uint256 startTime;
+        bool isStaked;
+        bool locked; // 🔑 locked tokens
+        uint256 manualReward;
+        bool hasManualReward;
+    }
+
+    mapping(address => StakeInfo[]) public stakes;
+    address[] public stakers;
+    mapping(address => bool) private hasStakedBefore;
+
+    uint256 public constant SIX_MONTHS = 181 days;
+    uint256 public constant ONE_YEAR = 365 days;
+    uint256 public constant HALF_YEAR_REWARD = 6;
+    uint256 public constant FULL_YEAR_REWARD = 12;
+    mapping(uint256 => bool) public proposalWithdrawn; // ✅ track if admin withdrew for a proposal
+
+    // ===== Events =====
+    event Staked(address indexed user, uint256 amount, uint256 time);
+    event Withdrawn(address indexed user, uint256 amount, uint256 reward, uint256 time);
+    event ManualRewardSet(address indexed user, uint256 index, uint256 reward);
+    event DAOAddressSet(address dao);
+    event AdminWalletSet(address admin);
+    event TransferredToAdmin(uint256 amount);
+    event TokensTransferred(address indexed to, uint256 amount);
+    event ReapprovedForNewDAO(address indexed newDAO, uint256 approvedAmount);
+    event DAOApproval(address indexed dao, uint256 amount);
+
+    constructor(address _token) {
+        require(_token != address(0), "Invalid token");
+        stakingToken = IERC20(_token);
+    }
+ // ===== Modifiers =====
+    modifier onlyAdmin() {
+        require(msg.sender == adminWallet, "Not authorized");
+        _;
+    }
+    // ===== Admin setters =====
+    function setDAOAddress(address _dao) external onlyOwner {
+        require(_dao != address(0), "Invalid DAO address");
+        daoAddress = _dao;
+        emit DAOAddressSet(_dao);
+    }
+
+    function setAdminWallet(address _admin) external onlyOwner {
+        require(_admin != address(0), "Invalid admin address");
+        adminWallet = _admin;
+        emit AdminWalletSet(_admin);
+    }
+  
+
+    // ===== Stake =====
+    function stake(uint256 _amount) external {
+        require(daoAddress != address(0), "DAO not set");
+        require(_amount > 0, "Amount must be > 0");
+
+        stakingToken.safeTransferFrom(msg.sender, address(this), _amount);
+
+        stakes[msg.sender].push(StakeInfo({
+            amount: _amount,
+            startTime: block.timestamp,
+            isStaked: true,
+            locked: true, // 🔒 lock on staking
+            manualReward: 0,
+            hasManualReward: false
+        }));
+
+        if (!hasStakedBefore[msg.sender]) {
+            stakers.push(msg.sender);
+            hasStakedBefore[msg.sender] = true;
+        }
+
+        // Approve DAO
+        uint256 currentAllowance = stakingToken.allowance(address(this), daoAddress);
+        // if (currentAllowance < _amount) {
+        //     uint256 newAllowance = currentAllowance + _amount;
+        //     if (currentAllowance != 0) stakingToken.safeApprove(daoAddress, 0);
+        //     stakingToken.safeApprove(daoAddress, newAllowance);
+        //     emit DAOApproval(daoAddress, newAllowance);
+        // }
+        if (currentAllowance < _amount) {
+    stakingToken.safeIncreaseAllowance(daoAddress, _amount - currentAllowance);
+    emit DAOApproval(daoAddress, currentAllowance + (_amount - currentAllowance));
+}
+
+        emit Staked(msg.sender, _amount, block.timestamp);
+    }
+
+    // ===== Manual Reward =====
+    function setManualRewardForAll(uint256 rewardPercent) external onlyOwner {
+        require(rewardPercent <= 100, "Invalid reward percentage");
+        for (uint256 u = 0; u < stakers.length; u++) {
+            address user = stakers[u];
+            StakeInfo[] storage userStakes = stakes[user];
+            for (uint256 i = 0; i < userStakes.length; i++) {
+                if (userStakes[i].isStaked) {
+                    userStakes[i].manualReward = rewardPercent;
+                    userStakes[i].hasManualReward = true;
+                    emit ManualRewardSet(user, i, rewardPercent);
+                }
+            }
+        }
+    }
+
+    function setManualRewardForUser(address user, uint256 rewardPercent) external onlyOwner {
+        require(user != address(0), "Invalid user");
+        require(rewardPercent <= 100, "Invalid reward percentage");
+        StakeInfo[] storage userStakes = stakes[user];
+        for (uint256 i = 0; i < userStakes.length; i++) {
+            if (userStakes[i].isStaked) {
+                userStakes[i].manualReward = rewardPercent;
+                userStakes[i].hasManualReward = true;
+                emit ManualRewardSet(user, i, rewardPercent);
+            }
+        }
+    }
+
+    // ===== View rewards =====
+    function getCurrentReward(address user, uint256 index) public view returns (uint256 rewardPercent) {
+        require(index < stakes[user].length, "Invalid stake index");
+        StakeInfo memory info = stakes[user][index];
+        if (!info.isStaked) return 0;
+        if (info.hasManualReward) return info.manualReward;
+        uint256 stakedTime = block.timestamp - info.startTime;
+        if (stakedTime < SIX_MONTHS) return 0;
+        else if (stakedTime < ONE_YEAR) return HALF_YEAR_REWARD;
+        else return FULL_YEAR_REWARD;
+    }
+
+    // ===== Withdraw =====
+    function withdraw(uint256 _index) external {
+        require(_index < stakes[msg.sender].length, "Invalid index");
+        StakeInfo storage info = stakes[msg.sender][_index];
+        require(info.isStaked, "Already withdrawn");
+
+        uint256 stakedTime = block.timestamp - info.startTime;
+        uint256 rewardPercentage;
+
+        if (stakedTime < SIX_MONTHS) {
+            revert("Cannot withdraw before 6 months");
+        } else if (info.hasManualReward) {
+            rewardPercentage = info.manualReward;
+        } else if (stakedTime < ONE_YEAR) {
+            rewardPercentage = HALF_YEAR_REWARD;
+        } else {
+            rewardPercentage = FULL_YEAR_REWARD;
+        }
+
+        uint256 amount = info.amount;
+        uint256 reward = (amount * rewardPercentage) / 100;
+
+        info.isStaked = false;
+
+        uint256 total = amount + reward;
+        stakingToken.safeTransfer(msg.sender, total);
+
+        emit Withdrawn(msg.sender, amount, reward, block.timestamp);
+    }
+
+    // ===== DAO unlock tokens =====
+    // function unlockTokens(uint256 _amount) external {
+    //     require(msg.sender == daoAddress, "Only DAO can call this");
+    //     uint256 remaining = _amount;
+    //     for (uint256 i = 0; i < stakers.length && remaining > 0; i++) {
+    //         StakeInfo[] storage userStakes = stakes[stakers[i]];
+    //         for (uint256 j = 0; j < userStakes.length && remaining > 0; j++) {
+    //             if (userStakes[j].isStaked && userStakes[j].locked) {
+    //                 if (userStakes[j].amount <= remaining) {
+    //                     remaining -= userStakes[j].amount;
+    //                     userStakes[j].locked = false;
+    //                 } else {
+    //                     userStakes[j].locked = false;
+    //                     remaining = 0;
+    //                 }
+    //             }
+    //         }
+    //     }
+    // }
+    function unlockTokens(uint256 _amount) external {
+    require(msg.sender == daoAddress, "Only DAO can call this");
+    uint256 remaining = _amount;
+
+    for (uint256 i = 0; i < stakers.length && remaining > 0; i++) {
+        StakeInfo[] storage userStakes = stakes[stakers[i]];
+        for (uint256 j = 0; j < userStakes.length && remaining > 0; j++) {
+            StakeInfo storage s = userStakes[j];
+            if (s.isStaked && s.locked) {
+                uint256 unlockAmount = s.amount <= remaining ? s.amount : remaining;
+                remaining -= unlockAmount;
+
+                if (unlockAmount < s.amount) {
+                    // Split stake: partially unlock
+                    s.amount -= unlockAmount;
+                    userStakes.push(StakeInfo({
+                        amount: unlockAmount,
+                        startTime: s.startTime,
+                        isStaked: true,
+                        locked: false,
+                        manualReward: s.manualReward,
+                        hasManualReward: s.hasManualReward
+                    }));
+                } else {
+                    s.locked = false;
+                }
+            }
+        }
+    }
+}
+
+// ===== View total unlocked tokens =====
+function getTotalUnlockedTokens() public view returns (uint256) {
+    uint256 unlocked = 0;
+    for (uint256 i = 0; i < stakers.length; i++) {
+        StakeInfo[] storage userStakes = stakes[stakers[i]];
+        for (uint256 j = 0; j < userStakes.length; j++) {
+            // Agar stake active hai aur lock removed hai, ya withdraw ho chuka hai amount 0 nahi
+            if (userStakes[j].isStaked && !userStakes[j].locked) {
+                unlocked += userStakes[j].amount;
+            }
+        }
+    }
+    return unlocked;
+}
+
+   
+      // ===== Admin withdraw =====
+    // function adminWithdraw(uint256 _amount) external onlyAdmin {
+    //     require(adminWallet != address(0), "Admin wallet not set");
+
+    //     uint256 unlockedBalance = 0;
+    //     for (uint256 i = 0; i < stakers.length; i++) {
+    //         StakeInfo[] storage userStakes = stakes[stakers[i]];
+    //         for (uint256 j = 0; j < userStakes.length; j++) {
+    //             if (userStakes[j].isStaked && !userStakes[j].locked) {
+    //                 unlockedBalance += userStakes[j].amount;
+    //             }
+    //         }
+    //     }
+
+    //     require(_amount <= unlockedBalance, "Insufficient unlocked tokens");
+    //     uint256 remaining = _amount;
+
+    //     for (uint256 i = 0; i < stakers.length && remaining > 0; i++) {
+    //         StakeInfo[] storage userStakes = stakes[stakers[i]];
+    //         for (uint256 j = 0; j < userStakes.length && remaining > 0; j++) {
+    //             if (userStakes[j].isStaked && !userStakes[j].locked) {
+    //                 if (userStakes[j].amount <= remaining) {
+    //                     remaining -= userStakes[j].amount;
+    //                     userStakes[j].amount = 0;
+    //                     userStakes[j].isStaked = false;
+    //                 } else {
+    //                     userStakes[j].amount -= remaining;
+    //                     remaining = 0;
+    //                 }
+    //             }
+    //         }
+    //     }
+
+    //     stakingToken.safeTransfer(adminWallet, _amount);
+    //     emit TransferredToAdmin(_amount);
+    // }
+      // ===== Check if proposal executed =====
+    function isProposalExecuted(uint256 proposalId) external view returns (bool) {
+        return proposalWithdrawn[proposalId];
+    }
+    // ===== Admin withdraw tied to proposal =====
+    // function adminWithdraw(uint256 _amount, uint256 proposalId) external onlyAdmin {
+    //     require(!proposalWithdrawn[proposalId], "Already withdrawn for this proposal");
+    //     require(adminWallet != address(0), "Admin wallet not set");
+
+    //     uint256 unlockedBalance = 0;
+    //     for (uint256 i = 0; i < stakers.length; i++) {
+    //         StakeInfo[] storage userStakes = stakes[stakers[i]];
+    //         for (uint256 j = 0; j < userStakes.length; j++) {
+    //             if (userStakes[j].isStaked && !userStakes[j].locked) {
+    //                 unlockedBalance += userStakes[j].amount;
+    //             }
+    //         }
+    //     }
+
+    //     require(_amount <= unlockedBalance, "Insufficient unlocked tokens");
+    //     uint256 remaining = _amount;
+
+    //     for (uint256 i = 0; i < stakers.length && remaining > 0; i++) {
+    //         StakeInfo[] storage userStakes = stakes[stakers[i]];
+    //         for (uint256 j = 0; j < userStakes.length && remaining > 0; j++) {
+    //             if (userStakes[j].isStaked && !userStakes[j].locked) {
+    //                 if (userStakes[j].amount <= remaining) {
+    //                     remaining -= userStakes[j].amount;
+    //                     userStakes[j].amount = 0;
+    //                     userStakes[j].isStaked = false;
+    //                 } else {
+    //                     userStakes[j].amount -= remaining;
+    //                     remaining = 0;
+    //                 }
+    //             }
+    //         }
+    //     }
+
+    //     stakingToken.safeTransfer(adminWallet, _amount);
+    //     proposalWithdrawn[proposalId] = true; // ✅ mark as withdrawn
+    //     emit TransferredToAdmin(_amount);
+    // }
+
+    function adminWithdraw(uint256 _amount, uint256 proposalId) external onlyAdmin {
+    require(!proposalWithdrawn[proposalId], "Already withdrawn for this proposal");
+    require(adminWallet != address(0), "Admin wallet not set");
+
+    uint256 unlockedBalance = getTotalUnlockedTokens();
+    require(_amount <= unlockedBalance, "Insufficient unlocked tokens");
+
+    uint256 remaining = _amount;
+    for (uint256 i = 0; i < stakers.length && remaining > 0; i++) {
+        StakeInfo[] storage userStakes = stakes[stakers[i]];
+        for (uint256 j = 0; j < userStakes.length && remaining > 0; j++) {
+            if (userStakes[j].isStaked && !userStakes[j].locked) {
+                if (userStakes[j].amount <= remaining) {
+                    remaining -= userStakes[j].amount;
+                    userStakes[j].amount = 0;
+                    userStakes[j].isStaked = false; // ✅ mark as withdrawn
+                } else {
+                    userStakes[j].amount -= remaining;
+                    remaining = 0;
+                }
+            }
+        }
+    }
+
+    stakingToken.safeTransfer(adminWallet, _amount);
+    proposalWithdrawn[proposalId] = true; // mark proposal as used
+    emit TransferredToAdmin(_amount);
+}
+
+
+    // ===== User views =====
+    function getStakeInfo(address user) external view returns (uint256 totalAmount, uint256 earliestStart) {
+        StakeInfo[] storage list = stakes[user];
+        uint256 total = 0;
+        uint256 earliest = type(uint256).max;
+        for (uint256 i = 0; i < list.length; i++) {
+            if (list[i].isStaked && list[i].amount > 0) {
+                total += list[i].amount;
+                if (list[i].startTime < earliest) earliest = list[i].startTime;
+            }
+        }
+        if (total == 0) return (0, 0);
+        if (earliest == type(uint256).max) earliest = list.length > 0 ? list[0].startTime : 0;
+        return (total, earliest);
+    }   
+       function getStakesByUser(address user) external view returns (StakeInfo[] memory) {
+    StakeInfo[] storage list = stakes[user];
+    StakeInfo[] memory allStakes = new StakeInfo[](list.length);
+    for (uint256 i = 0; i < list.length; i++) allStakes[i] = list[i];
+    return allStakes;
+}
+
+
+    // ===== Admin-only =====
+    // function getAllStakers() external view onlyOwner returns (address[] memory) {
+    //     return stakers;
+    // }
+    function getAllStakingDetails() external view returns (
+    address[] memory users,
+    uint256[][] memory amounts,
+    uint256[][] memory startTimes,
+    uint256[][] memory endTimes
+) {
+    uint256 userCount = stakers.length;
+    users = new address[](userCount);
+    amounts = new uint256[][](userCount);
+    startTimes = new uint256[][](userCount);
+    endTimes = new uint256[][](userCount);
+
+    for (uint256 i = 0; i < userCount; i++) {
+        address user = stakers[i];
+        users[i] = user;
+        StakeInfo[] storage sList = stakes[user];
+        uint256 stakeCount = sList.length;
+
+        amounts[i] = new uint256[](stakeCount);
+        startTimes[i] = new uint256[](stakeCount);
+        endTimes[i] = new uint256[](stakeCount);
+
+        for (uint256 j = 0; j < stakeCount; j++) {
+            amounts[i][j] = sList[j].amount;
+            startTimes[i][j] = sList[j].startTime;
+            // agar withdraw ho chuki stake toh endTime = withdraw time, else 0 (abhi tak active)
+            endTimes[i][j] = sList[j].isStaked ? 0 : sList[j].startTime + 0; // yahan aap withdraw time add kar sakte ho
+        }
+    }
+}
+
+
+    function getAllActiveStakes() external view onlyOwner returns (address[] memory, StakeInfo[][] memory) {
+        StakeInfo[][] memory activeStakes = new StakeInfo[][](stakers.length);
+        for (uint256 i = 0; i < stakers.length; i++) {
+            StakeInfo[] storage userStakes = stakes[stakers[i]];
+            uint256 count = 0;
+            for (uint256 j = 0; j < userStakes.length; j++) if (userStakes[j].isStaked) count++;
+
+            StakeInfo[] memory temp = new StakeInfo[](count);
+            uint256 k = 0;
+            for (uint256 j = 0; j < userStakes.length; j++) {
+                if (userStakes[j].isStaked) {
+                    temp[k] = userStakes[j];
+                    k++;
+                }
+            }
+            activeStakes[i] = temp;
+        }
+        return (stakers, activeStakes);
+    }
+
+    function transferToAdmin(uint256 _amount) external {
+        require(msg.sender == daoAddress, "Only DAO can call this");
+        require(adminWallet != address(0), "Admin wallet not set");
+        require(_amount <= stakingToken.balanceOf(address(this)), "Insufficient balance");
+
+        stakingToken.safeTransfer(adminWallet, _amount);
+        emit TransferredToAdmin(_amount);
+    }
+
+    function transferTokens(address to, uint256 amount) external onlyOwner {
+        require(to != address(0), "Invalid recipient");
+        require(amount > 0, "Amount must be > 0");
+        require(amount <= stakingToken.balanceOf(address(this)), "Insufficient balance");
+
+        stakingToken.safeTransfer(to, amount);
+        emit TokensTransferred(to, amount);
+    }
+
+    function reapproveForNewDAO(address newDAO) external onlyOwner {
+        require(newDAO != address(0), "Invalid new DAO address");
+        uint256 balance = stakingToken.balanceOf(address(this));
+        require(balance > 0, "No tokens to approve");
+
+        stakingToken.safeApprove(newDAO, 0);
+        stakingToken.safeApprove(newDAO, balance);
+
+        emit ReapprovedForNewDAO(newDAO, balance);
+    }
+    function getTotalBalance() external view returns (uint256) {
+    return stakingToken.balanceOf(address(this));
+    }
+}
+
